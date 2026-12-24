@@ -70,7 +70,7 @@ data "aws_iam_principal_policy_simulation" "test" {
   for_each          = local.permission_tests
   policy_source_arn = aws_iam_user.role[each.value.user].arn
   action_names      = [each.value.action]
-  resource_arns     = [each.value.resource]
+  resource_arns     = each.value.resource == "*" ? null : [each.value.resource]
   depends_on        = [aws_iam_group_policy.role, aws_iam_user_group_membership.role]
 }
 
