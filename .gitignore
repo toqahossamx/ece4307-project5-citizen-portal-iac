@@ -1,0 +1,10 @@
+.terraform/
+*.tfstate*
+*.tfplan
+*.tfvars
+*.pem
+*.key
+*.zip
+__pycache__/
+.pytest_cache/
+evidence/

@@ -1,0 +1,41 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: One-time setup. Where Terraform keeps its state, and the role GitHub Actions uses instead of access keys.
+Parameters:
+  Subject:
+    Type: String
+    Description: The exact GitHub repository and branch allowed to deploy
+Resources:
+  State:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "p5iac-tfstate-${AWS::AccountId}"
+      VersioningConfiguration: { Status: Enabled }
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration:
+        { BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true }
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: p5iac-github-deploy
+      Description: Terraform deployments from the main branch of one repository. Delete after the course.
+      MaxSessionDuration: 7200
+      # Terraform creates IAM users, roles, networks and databases, so this role is broad.
+      # It is limited by WHO can use it: one repository, one branch, short-lived credentials.
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/AdministratorAccess]
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Federated: !Sub "arn:aws:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com" }
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Ref Subject
+Outputs:
+  RoleArn: { Value: !GetAtt DeployRole.Arn }
+  StateBucket: { Value: !Ref State }

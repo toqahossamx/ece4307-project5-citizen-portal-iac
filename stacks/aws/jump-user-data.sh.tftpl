@@ -1,0 +1,10 @@
+#!/bin/bash
+for v in 17 16 15; do dnf install -y postgresql$v && break; done
+cat > /usr/local/bin/p5-psql <<'S'
+#!/bin/bash
+# Opens psql on the private database. The password comes from SSM and is never shown.
+export AWS_DEFAULT_REGION=${region}
+get() { aws ssm get-parameter --name "/${name}/$1" --with-decryption --query Parameter.Value --output text; }
+PGHOST=$(get db_host) PGPASSWORD=$(get db_pass) PGUSER=citizenadmin PGDATABASE=citizen_portal PGSSLMODE=require exec psql "$@"
+S
+chmod 755 /usr/local/bin/p5-psql

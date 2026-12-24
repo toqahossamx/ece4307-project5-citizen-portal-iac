@@ -1,0 +1,231 @@
+name: deploy
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+env:
+  TF_VERSION: "~1.13.0"
+  TF_IN_AUTOMATION: "true"
+  STATE_REGION: eu-west-1
+  TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+
+jobs:
+  test-and-scan:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env: { POSTGRES_USER: ci, POSTGRES_PASSWORD: ci-only, POSTGRES_DB: citizen_portal }
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U ci -d citizen_portal" --health-interval 5s --health-retries 10
+    env: { DB_HOST: localhost, DB_USER: ci, DB_PASS: ci-only, DB_SSLMODE: disable }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-dev.txt
+      - name: Smoke tests
+        run: pytest -v tests/test_smoke.py
+      - name: SAST (bandit)
+        run: bandit -r app/ -ll
+      - name: Build image
+        run: docker build -t citizen-portal:ci ./app
+      - name: Container scan (trivy)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: citizen-portal:ci
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+
+  validate:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cloud: [aws, azure, gcp]
+    defaults:
+      run:
+        working-directory: stacks/${{ matrix.cloud }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - run: terraform init -backend=false -input=false
+      - run: terraform validate
+      - name: Formatting (advice only)
+        run: terraform fmt -check -diff || true
+
+  deploy-aws:
+    needs: [test-and-scan, validate]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push' && vars.AWS_ROLE_ARN != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    concurrency: { group: "terraform-aws", cancel-in-progress: false }
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TF_VAR_image_tag: ${{ github.sha }}
+      TF_VAR_alert_email: ${{ secrets.ALERT_EMAIL }}
+      TF_VAR_cloudflare_zone_id: ${{ vars.CLOUDFLARE_ZONE_ID }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+    defaults:
+      run:
+        working-directory: stacks/aws
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.STATE_REGION }}
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - name: Terraform init
+        run: terraform init -input=false -backend-config="bucket=$TF_STATE_BUCKET" -backend-config="key=aws.tfstate" -backend-config="region=$STATE_REGION" -backend-config="use_lockfile=true"
+      - name: Create the image registry first
+        run: terraform apply -input=false -auto-approve -target=aws_ecr_repository.app
+      - name: Build and push the image
+        run: |
+          REGISTRY=$(terraform output -raw registry)
+          aws ecr get-login-password --region eu-west-1 | docker login --username AWS --password-stdin "${REGISTRY%%/*}"
+          docker build -t "$REGISTRY:$GITHUB_SHA" ../../app
+          docker push "$REGISTRY:$GITHUB_SHA"
+      - name: Terraform plan
+        run: terraform plan -input=false -out=tfplan
+      - name: Terraform apply
+        run: terraform apply -input=false tfplan
+      - name: Confirm the new version is the one running
+        run: |
+          want=$(terraform output -raw task_definition)
+          run=$(aws ecs describe-services --region eu-west-1 --cluster "$(terraform output -raw cluster)" --services "$(terraform output -raw service)" --query 'services[0].taskDefinition' --output text)
+          echo "wanted $want, running $run"
+          test "$want" = "$run" || { echo "::error::ECS rolled the release back"; exit 1; }
+      - name: Results
+        run: terraform output
+
+  deploy-azure:
+    needs: [test-and-scan, validate]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push' && vars.AZURE_CLIENT_ID != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    concurrency: { group: "terraform-azure", cancel-in-progress: false }
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TF_VAR_image_tag: ${{ github.sha }}
+      ARM_USE_OIDC: "true"
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      TF_VAR_location: ${{ vars.AZURE_LOCATION }}
+    defaults:
+      run:
+        working-directory: stacks/azure
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.STATE_REGION }}
+      - uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - name: Terraform init
+        run: terraform init -input=false -backend-config="bucket=$TF_STATE_BUCKET" -backend-config="key=azure.tfstate" -backend-config="region=$STATE_REGION" -backend-config="use_lockfile=true"
+      - name: Create the image registry first
+        run: terraform apply -input=false -auto-approve -target=azurerm_container_registry.main
+      - name: Build and push the image
+        run: |
+          REGISTRY=$(terraform output -raw registry)
+          az acr login --name "$(terraform output -raw registry_name)"
+          docker build -t "$REGISTRY:$GITHUB_SHA" ../../app
+          docker push "$REGISTRY:$GITHUB_SHA"
+      - name: Terraform plan
+        run: terraform plan -input=false -out=tfplan
+      - name: Terraform apply
+        run: terraform apply -input=false tfplan
+      - name: Smoke test on the live site
+        run: |
+          URL=$(terraform output -raw url)
+          for i in $(seq 1 30); do curl -fsS -m 10 "$URL/health" && echo && curl -fsS "$URL/whoami" && echo && echo "LIVE: $URL" && exit 0; sleep 10; done
+          exit 1
+
+  deploy-gcp:
+    needs: [test-and-scan, validate]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push' && vars.GCP_WIF_PROVIDER != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    concurrency: { group: "terraform-gcp", cancel-in-progress: false }
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TF_VAR_image_tag: ${{ github.sha }}
+      TF_VAR_project_id: ${{ vars.GCP_PROJECT_ID }}
+    defaults:
+      run:
+        working-directory: stacks/gcp
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.STATE_REGION }}
+      - id: gcp
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          token_format: access_token
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - name: Terraform init
+        run: terraform init -input=false -backend-config="bucket=$TF_STATE_BUCKET" -backend-config="key=gcp.tfstate" -backend-config="region=$STATE_REGION" -backend-config="use_lockfile=true"
+      - name: Create the image registry first
+        run: terraform apply -input=false -auto-approve -target=google_artifact_registry_repository.main
+      - name: Build and push the image
+        env:
+          GCP_TOKEN: ${{ steps.gcp.outputs.access_token }}
+        run: |
+          REGISTRY=$(terraform output -raw registry)
+          echo "$GCP_TOKEN" | docker login -u oauth2accesstoken --password-stdin "https://${REGISTRY%%/*}"
+          docker build -t "$REGISTRY:$GITHUB_SHA" ../../app
+          docker push "$REGISTRY:$GITHUB_SHA"
+      - name: Terraform plan
+        run: terraform plan -input=false -out=tfplan
+      - name: Terraform apply
+        run: terraform apply -input=false tfplan
+      - name: Smoke test on the live site
+        run: |
+          URL=$(terraform output -raw url)
+          for i in $(seq 1 30); do curl -fsS -m 10 "$URL/health" && echo && curl -fsS "$URL/whoami" && echo && echo "LIVE: $URL" && exit 0; sleep 10; done
+          exit 1

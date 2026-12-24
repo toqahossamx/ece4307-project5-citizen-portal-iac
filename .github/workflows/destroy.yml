@@ -1,0 +1,139 @@
+name: destroy
+on:
+  workflow_dispatch:
+    inputs:
+      cloud:
+        description: Which cloud to delete
+        type: choice
+        options: [aws, azure, gcp]
+      confirm:
+        description: Type DESTROY to permanently delete everything there, databases included
+        required: true
+permissions:
+  contents: read
+env:
+  TF_VERSION: "~1.13.0"
+  TF_IN_AUTOMATION: "true"
+  STATE_REGION: eu-west-1
+  TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+
+jobs:
+  destroy-aws:
+    if: github.ref == 'refs/heads/main' && inputs.cloud == 'aws' && inputs.confirm == 'DESTROY'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    concurrency: { group: "terraform-aws", cancel-in-progress: false }
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TF_VAR_image_tag: ${{ github.sha }}
+      TF_VAR_alert_email: ${{ secrets.ALERT_EMAIL }}
+      TF_VAR_cloudflare_zone_id: ${{ vars.CLOUDFLARE_ZONE_ID }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+    defaults:
+      run:
+        working-directory: stacks/aws
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.STATE_REGION }}
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - name: Terraform init
+        run: terraform init -input=false -backend-config="bucket=$TF_STATE_BUCKET" -backend-config="key=aws.tfstate" -backend-config="region=$STATE_REGION" -backend-config="use_lockfile=true"
+      - run: terraform destroy -input=false -auto-approve
+      - name: Proof that nothing is left
+        run: |
+          left=$(terraform state list | grep -v '^data\.' || true)
+          echo "Resources left in Terraform state: ${left:-none}"
+          test -z "$left"
+  destroy-azure:
+    if: github.ref == 'refs/heads/main' && inputs.cloud == 'azure' && inputs.confirm == 'DESTROY'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    concurrency: { group: "terraform-azure", cancel-in-progress: false }
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TF_VAR_image_tag: ${{ github.sha }}
+      ARM_USE_OIDC: "true"
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      TF_VAR_location: ${{ vars.AZURE_LOCATION }}
+    defaults:
+      run:
+        working-directory: stacks/azure
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.STATE_REGION }}
+      - uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - name: Terraform init
+        run: terraform init -input=false -backend-config="bucket=$TF_STATE_BUCKET" -backend-config="key=azure.tfstate" -backend-config="region=$STATE_REGION" -backend-config="use_lockfile=true"
+      - run: terraform destroy -input=false -auto-approve
+      - name: Proof that nothing is left
+        run: |
+          left=$(terraform state list | grep -v '^data\.' || true)
+          echo "Resources left in Terraform state: ${left:-none}"
+          test -z "$left"
+  destroy-gcp:
+    if: github.ref == 'refs/heads/main' && inputs.cloud == 'gcp' && inputs.confirm == 'DESTROY'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    concurrency: { group: "terraform-gcp", cancel-in-progress: false }
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TF_VAR_image_tag: ${{ github.sha }}
+      TF_VAR_project_id: ${{ vars.GCP_PROJECT_ID }}
+    defaults:
+      run:
+        working-directory: stacks/gcp
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.STATE_REGION }}
+      - id: gcp
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          token_format: access_token
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - name: Terraform init
+        run: terraform init -input=false -backend-config="bucket=$TF_STATE_BUCKET" -backend-config="key=gcp.tfstate" -backend-config="region=$STATE_REGION" -backend-config="use_lockfile=true"
+      - run: terraform destroy -input=false -auto-approve
+      - name: Proof that nothing is left
+        run: |
+          left=$(terraform state list | grep -v '^data\.' || true)
+          echo "Resources left in Terraform state: ${left:-none}"
+          test -z "$left"
